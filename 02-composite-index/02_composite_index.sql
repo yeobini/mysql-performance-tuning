@@ -140,3 +140,82 @@ WHERE database_name = 'dba_portfolio_perf'
 --   needed in a foreign key constraint
 --
 -- DROP INDEX idx_orders_member_status ON orders;
+
+-- 9) 선두 컬럼 규칙 검증
+
+-- 복합 인덱스 (member_id, order_status) 가 있는 상태에서
+-- 후행 컬럼인 order_status 만 조건으로 주면 인덱스를 쓸 수 있는가?
+--
+-- 측정값으로 '취소'(20,000건, 전체의 1%)를 사용한다.
+-- 인덱스를 쓰지 못하는 원인은 두 가지가 가능하다.
+--   1. 구조   - 선두 컬럼이 아니라서 구간을 집을 수 없다
+--   2. 선택도 - 조건에 맞는 행이 너무 많아 옵티마이저가 거부한다
+-- '취소'는 선택도(1%)가 가장 좋은 값이므로 2번이 배제된다.
+-- 그런데도 인덱스를 쓰지 못하면 원인은 1번이다.
+-- '배송완료'(70%)로 측정하면 두 원인이 동시에 성립해 구분할 수 없다.
+
+-- 9-1. 선두 컬럼만 조건으로 사용 (대조군)
+
+EXPLAIN
+SELECT * FROM orders WHERE member_id = 1;
+
+-- 9-2. 후행 컬럼만 조건으로 사용 + 전체 컬럼 조회
+
+-- 인덱스를 훑어도 전체 컬럼이 필요해 테이블에 다시 접근해야 한다.
+-- 북마크 룩업 20,000번은 테이블 페이지의 약 93%를 건드리므로
+-- 테이블을 순차로 읽는 것이 더 싸다.
+
+EXPLAIN
+SELECT * FROM orders WHERE order_status = '취소';
+
+
+-- 9-3. 후행 컬럼만 조건으로 사용 + 커버링
+
+-- 조건은 9-2 와 같고 SELECT 목록만 다르다.
+-- 인덱스만으로 답이 되므로 테이블에 가지 않는다.
+-- 인덱스(75.7MB)가 테이블(115.7MB)보다 작아 인덱스를 훑는 쪽을 고른다.
+-- 단 type=index 는 전체를 훑는 것이므로 좁힌 것은 아니다. rows 를 함께 봐야 한다.
+
+EXPLAIN
+SELECT order_status FROM orders WHERE order_status = '취소';
+
+-- 10) 전체 스캔 시간 측정
+
+-- 접근 단계와 처리 단계의 비용을 분리해 본다.
+-- actual time 은 자식 노드의 시간을 포함한 누적값이므로
+-- Filter 자기 몫 = Filter 의 값 - 자식 노드의 값 으로 구한다.
+
+-- 각각 2회 실행한다.
+EXPLAIN ANALYZE
+SELECT * FROM orders WHERE order_status = '취소';
+
+EXPLAIN ANALYZE
+SELECT order_status FROM orders WHERE order_status = '취소';
+
+-- 11) 전체 스캔의 디스크 읽기 확인
+
+-- 읽는 양이 버퍼 풀(128MB)을 넘으면 적중률이 떨어진다.
+-- 쿼리 전후로 찍어 차이를 본다.
+
+SHOW STATUS LIKE 'Innodb_buffer_pool_read%';
+
+EXPLAIN ANALYZE
+SELECT * FROM orders WHERE order_status = '취소';
+
+SHOW STATUS LIKE 'Innodb_buffer_pool_read%';
+
+-- 커버링 쿼리로 같은 측정.
+-- 같은 쿼리를 두 번 실행해도 디스크 읽기가 줄지 않는다.
+-- 풀스캔으로 읽은 페이지는 버퍼 풀에 오래 남지 않는다.
+SHOW STATUS LIKE 'Innodb_buffer_pool_read%';
+
+EXPLAIN ANALYZE
+SELECT order_status FROM orders WHERE order_status = '취소';
+
+SHOW STATUS LIKE 'Innodb_buffer_pool_read%';
+
+EXPLAIN ANALYZE
+SELECT order_status FROM orders WHERE order_status = '취소';
+
+SHOW STATUS LIKE 'Innodb_buffer_pool_read%';
+
