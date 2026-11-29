@@ -219,3 +219,109 @@ SELECT order_status FROM orders WHERE order_status = '취소';
 
 SHOW STATUS LIKE 'Innodb_buffer_pool_read%';
 
+-- 12) 컬럼 순서 - 등치 조건과 범위 조건을 섞는 경우
+
+-- 대상 쿼리 : 특정 기간에 배송중인 주문 조회
+--   order_status = '배송중'          등치 조건
+--   order_date   7월 범위            범위 조건
+--
+-- 같은 두 컬럼으로 순서만 다른 인덱스 두 개를 만들어 비교한다.
+
+-- 날짜 조건은 BETWEEN 대신 >= 와 < 로 쓴다.
+-- order_date 가 DATETIME 이므로 BETWEEN '2025-07-01' AND '2025-07-31' 로 쓰면
+-- 7월 31일의 00:00:00 만 포함되고 그날의 나머지 시간이 빠진다.
+
+-- 12-0. 분포 확인
+
+-- 데이터가 들어있는 날짜 범위
+SELECT MIN(order_date), MAX(order_date) FROM orders;
+
+-- 조건에 맞는 실제 건수 
+SELECT COUNT(*) FROM orders
+WHERE order_status = '배송중'
+  AND order_date >= '2025-07-01' AND order_date < '2025-08-01';
+
+-- 7월 전체 건수 
+SELECT COUNT(*) FROM orders
+WHERE order_date >= '2025-07-01' AND order_date < '2025-08-01';
+
+-- 12-1. 인덱스 없는 상태 (baseline)
+-- 조건이 두 개이고 둘 다 통계가 없으므로 filtered 가 기본값의 곱으로 나온다.
+--   등치   1/10   = 10%
+--   양쪽 범위 1/3 × 1/3 = 1/9 = 11.1%
+--   곱하면 1.111%
+
+EXPLAIN
+SELECT order_id, member_id, order_date, total_price
+FROM orders
+WHERE order_status = '배송중'
+  AND order_date >= '2025-07-01' AND order_date < '2025-08-01';
+
+-- Filter 의 첫 행 시간이 크게 나오는데, 이는 조건에 맞는 데이터가
+-- 테이블 후반부에 있다는 뜻이다 (날짜순 적재).
+
+EXPLAIN ANALYZE
+SELECT order_id, member_id, order_date, total_price
+FROM orders
+WHERE order_status = '배송중'
+  AND order_date >= '2025-07-01' AND order_date < '2025-08-01';
+
+-- 12-2. 잘못된 순서 : (범위 컬럼, 등치 컬럼)
+
+CREATE INDEX idx_date_status ON orders(order_date, order_status);
+ANALYZE TABLE orders;
+
+SHOW INDEX FROM orders;
+
+-- EXPLAIN ANALYZE 의 over (...) 부분을 본다.
+-- order_status 가 등치가 아니라 하한(>=)으로만 쓰인다.
+-- key_len 은 87 로 두 컬럼 바이트 합이지만, 실제로 좁힌 것은 날짜뿐이다.
+-- Extra 의 Using index condition 은 ICP 로, 북마크 룩업 횟수를 줄인다.
+
+EXPLAIN
+SELECT order_id, member_id, order_date, total_price
+FROM orders
+WHERE order_status = '배송중'
+  AND order_date >= '2025-07-01' AND order_date < '2025-08-01';
+
+EXPLAIN ANALYZE
+SELECT order_id, member_id, order_date, total_price
+FROM orders
+WHERE order_status = '배송중'
+  AND order_date >= '2025-07-01' AND order_date < '2025-08-01';
+
+-- 12-3. 올바른 순서 : (등치 컬럼, 범위 컬럼)
+
+-- 둘 다 두면 옵티마이저가 어느 쪽을 고를지 섞이므로 기존 것을 지운다.
+DROP INDEX idx_date_status ON orders;
+
+CREATE INDEX idx_status_date ON orders(order_status, order_date);
+ANALYZE TABLE orders;
+
+SHOW INDEX FROM orders;
+
+-- key_len 과 Extra 는 12-2 와 같지만 rows 와 filtered 가 다르다.
+-- rows   168,756 → 24,410
+-- filtered  10% → 100%   (읽은 것이 전부 결과. ICP 가 버릴 것이 없다)
+EXPLAIN
+SELECT order_id, member_id, order_date, total_price
+FROM orders
+WHERE order_status = '배송중'
+  AND order_date >= '2025-07-01' AND order_date < '2025-08-01';
+
+EXPLAIN ANALYZE
+SELECT order_id, member_id, order_date, total_price
+FROM orders
+WHERE order_status = '배송중'
+  AND order_date >= '2025-07-01' AND order_date < '2025-08-01';
+
+-- 12-4. 인덱스 크기 확인
+
+SELECT
+    index_name,
+    stat_value AS pages,
+    ROUND(stat_value * 16 / 1024, 1) AS size_mb
+FROM mysql.innodb_index_stats
+WHERE database_name = 'dba_portfolio_perf'
+  AND table_name    = 'orders'
+  AND stat_name     = 'size';
